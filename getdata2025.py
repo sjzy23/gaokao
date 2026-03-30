@@ -1,410 +1,590 @@
 # -*- coding: utf-8 -*-
+"""
+高考数据爬取脚本 - 定制版
+从百度高考 API 获取各大学专业组列表及各省市录取分数线
 
+用法:
+    python getdata2025.py              # 按 config.py 配置爬取全部数据
+    python getdata2025.py schools      # 仅爬取学校列表
+    python getdata2025.py scores       # 仅爬取学校录取分数线
+    python getdata2025.py majors       # 仅爬取专业分数线（含专业组）
+    python getdata2025.py plans        # 仅爬取招生计划
+    python getdata2025.py export       # 仅导出 CSV
+"""
+
+import json
+import os
+import sys
+import threading
+import time
+from datetime import datetime
+from urllib.parse import quote
 
 import requests
-import json
-import threading
-from threading import Thread
+
+from config import (
+    AUTO_EXPORT_CSV,
+    CURRICULUM,
+    DOWNLOAD_LOGOS,
+    MAX_SCHOOLS,
+    PAGE_SIZE,
+    PROVINCES,
+    REQUEST_DELAY,
+    SCHOOL_LIST_START_PAGE,
+    THREAD_COUNT,
+    YEAR_END,
+    YEAR_START,
+)
 from dbconn2025 import DBConn
-from datetime import datetime
-import urllib.request
-from urllib.parse import urlparse
-import sys
-import base64
-import os
-import time
+
+BASE_URL = "https://gaokao.baidu.com/gk/gkschool"
+
+session = requests.Session()
+session.headers.update(
+    {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://gaokao.baidu.com/",
+    }
+)
+
+_print_lock = threading.Lock()
 
 
-#学校清单
-# schoolListUrl="https://gaokao.baidu.com/gk/gkschool/list?province=&city=&batch=&character=&type=&education=&nature=&needFilter=0&rn=10&"
-schoolListUrl="https://gaokao.baidu.com/gk/gkschool/list?rn=10&"
-#分数线，针对浙江3+3
-schoolScoreUrl="https://gaokao.baidu.com/gk/gkschool/schoolscore?curriculum=3%2B3综合&"
-# 参数pn-页数，school-中文学校名，province-省，year-年份
-schoolMajorScoreUrl="https://gaokao.baidu.com/gk/gkschool/majorscore?rn=10&curriculum=&subject=&sortType&version=2&needFilter=1&"
-# 参数pn-第几条记录开始，query-中文学校名，province-省，year-年份,curriculum-课程类型,3+3综合,rn-每页记录数
-schoolPlanUrl="https://gaokao.baidu.com/gk/gkschool/getrecruitingscheme?curriculum=3%2B3综合"
-
-schoolFieldList=["\"college_name\"" ,"\"rankTypeShow\"" ,"rankType","rank",\
-    "globalRank","\"uniqueRank\"","province","city","location",\
-    "school_type","\"education\"","nature","batch","score_city",\
-    "score_list","tag","logourl"]
-
-schoolScoreFieldList=["\"legalName\"","province","year","curriculum",\
-    "\"batchName\"","\"enrollType\"","\"minScore\"","\"minScoreOrder\"",\
-    "\"minCha\"","\"enrollNum\""]
-
-schoolMajorScoreFieldList=["\"legalName\"" ,"\"majorName\"","province","year",\
-    "curriculum","\"batchName\"","tags","\"minScore\"","\"minScoreOrder\"",\
-    "\"simpleMajorName\"","\"majorNameDesc\"","\"simplifySpecialCourse\"",\
-    "\"specialCourse\"","\"majorGroup\""]
-
-schoolPlanFieldList=["major_name","province",\
-					 "curriculum","category","year",\
-					 "batch_name","enroll_num","tuition","lengthOfSchooling","selectSubjects"]
-
-# ======获取高校信息
-def getSchoolList(pageno):
-	url=schoolListUrl+"pn="+str(pageno)
-	# print(url)
-	# print(pageno)
-	response=requests.get(url)
-	# print(response)
-	respText=response.text
-	# print(respText)
-	respJson=json.loads(respText)
-	# print(respJson["status"])
-	
-	# print(respJson["data"]["ranking"]["tRow"][0]["college_name"])
-	return respJson["data"]["ranking"]["tRow"]
-
-# 更新所有学校信息
-def getAllSchool():
-
-	# deleteAllSchool()
-
-	bFlag=True
-	# pageno=1
-	pageno=1
-	count=0
-	while(bFlag):
-		data=getSchoolList(pageno)
-		if len(data)==0 :
-			bFlag=False
-		for key in range(len(data)):
-			count=count+1
-
-			# print(count,data[key]["college_name"])
-			# print(data[key])
-			insertSchool(data[key])
-
-		print("第",pageno,"页")
-		time.sleep(1)
-		pageno=pageno+1
-
-def deleteAllSchool():
-	sqlstr="delete from college_info"
-	dbconn=DBConn()
-	dbconn.execSql(sqlstr)
-
-def insertSchool(schoolInfo):
-	# dbconn=DBConn()
-	# print(schoolInfo["college_name"])
-
-	sqlstr="insert into college_info("
-
-	values="values("
-
-	for num in schoolFieldList :
-		fieldname=num.replace('\"','')
-		if fieldname in schoolInfo:
-			sqlstr=sqlstr+num+","
-			if fieldname=='logourl'  :
-				values=values+"'"+str(schoolInfo["logo"])+"',"
-			else :
-				values=values+"'"+str(schoolInfo[fieldname]).replace('\'','\'\'')+"',"
-				
-	# print(sqlstr)
-	sqlstr=sqlstr+"logourl,"
-	values=values+"'"+str(schoolInfo["logo"])+"',"
-	# print(values)
-
-    #下载图片文件并保存进数据库2022.12.20
-	logoUrl=schoolInfo["logo"]
-	a=urlparse(logoUrl)
-	file_path=a.path
-	filename=os.path.basename(a.path)
-	urllib.request.urlretrieve(logoUrl,filename=filename)
-	
-    # 打开图片编码成base64的字节码后存入
-	jpg_byte=None
-	content=None
-	with open(filename,'rb') as f:
-		jpg_byte=f.read()
-		content=base64.b64encode(jpg_byte)
-
-	#删除文件
-	os.remove(filename)
-
-    #插入数据库
-	#==================================
-	try:
-		sqlstr=sqlstr[0:len(sqlstr)-1]+")\n"+values[0:len(values)-1]+")"
-		dbconn=DBConn()
-		dbconn.execSql(sqlstr)
-	except Exception as e:
-		print(sqlstr)
-		raise e
-	
-    #更新数据库logo
-	college_name=schoolInfo["college_name"]
-	sqlstr1="update college_info set logo=? where college_name=?"
-	dbconn=DBConn()
-	dbconn.conn.execute(sqlstr1,(content,college_name))
-	dbconn.conn.commit()
-
-	print(schoolInfo["college_name"],"数据更新完成")
-	
-def getAllSchoolName():
-	sqlstr="select college_name from college_info order by id limit 100 offset 2900"
-
-	dbconn=DBConn()
-	schools=dbconn.execQuery(sqlstr)
-
-	return schools
-
-	
-# ===========================
-# 录取分数线
-def getScore(college_name,province,year):
-	url=schoolScoreUrl+"school="+str(college_name)+"&province="+str(province)+"&year="+str(year)
-	print(url)
-	response=requests.get(url)
-	respText=response.text
-	# print(respText)
-	respJson=json.loads(respText)
-	retJson=None
-	try:
-		retJson=respJson["data"]["school_score"]["dataList"]
-	except Exception as e:
-		print(e)
-		print(respJson)
-		return None
-	
-	return retJson
-
-def deleteAllSchoolScore():
-	sqlstr="delete from schoolscore"
-	dbconn=DBConn()
-	dbconn.execSql(sqlstr)
-
-# 获取学校分数线
-def insertSchoolScore():
-	deleteAllSchoolScore()
-
-	schoolNames=getAllSchoolName()
-
-	startTime=datetime.now()
-
-	# 更新2020-2024年各高校录取分数线数据
-	count=0
-	for schoolName in schoolNames:
-		year=2024
-		while year>2019 :
-			schoolscores=getScore(schoolName[0],"浙江",year)
-			if schoolscores==None :
-				year=year-1
-				continue
-			# print(schoolscores)
-			for schoolscore in schoolscores :
-
-				sqlstr="insert into schoolscore("
-
-				values="values("
-
-				if schoolscore['year']==str(year):
-					#插入数据库
-					for num in schoolScoreFieldList :
-						fieldname=num.replace('\"','')
-						if fieldname in schoolscore:
-							sqlstr=sqlstr+num+","
-							values=values+"'"+str(schoolscore[fieldname]).replace('\'','\'\'')+"',"
-				sqlstr=sqlstr[0:len(sqlstr)-1]+")\n"+values[0:len(values)-1]+")"
-				count=count+1
-				#插入数据库
-				# print(sqlstr,"\n")
-				print(count)
-				# if count%100 == 0 :
-				# 	print("已更新：",count,"\n")
-				dbconn=DBConn()
-				dbconn.execSql(sqlstr)
-				# print(schoolscore,"\n")
-				# print(sqlstr,"\n")
-
-			year=year-1
-	endTime=datetime.now()
-	print("已更新",count,"条高校录取分数线，耗时：",(endTime-startTime),"\n")
-
-#================================================================
-# 获取专业分数线
-def getMajorScore(college_name,province,year):
-	url=schoolMajorScoreUrl+"school="+str(college_name)+"&province="+str(province)+"&year="+str(year)
-
-	bFlag=True
-	pn=1
-	# delMajorScore(college_name,province)
-
-	while bFlag :
-		response=requests.get(url+"&pn="+str(pn))
-		print(url+"&pn="+str(pn))
-		pn=pn+1
-		respText=response.text
-		# print(respText)
-		respJson=json.loads(respText)
-		print(url)
-		majorscores=None
-		try:
-			if respJson["errno"]!=0:
-				break
-
-			majorscores=respJson["data"]["major_score"]["dataList"]
-
-		# print(majorscores)
-
-			if len(majorscores)<=0 :
-				bFlag=False
-			else:
-				if majorscores[0]["year"]!=str(year) :
-					bFlag=False
-				else:
-					for majorscore in majorscores :
-						# insertMajorScore(majorscore)
-						print(majorscore)
-					print(college_name,"-",province,"-",year,"-","查询成功！")
-		except:
-			bFlag=False
-			print(college_name,"-",province,"-",year,"-","查询出错！")
-			
-def delMajorScore(college_name,province):
-	sqlstr="delete from majorscore where \"legalName\"='"+college_name+"' and province='"+province+"'"
-	dbconn=DBConn()
-	dbconn.execSql(sqlstr)
-	
-
-def delAllMajorScore():
-	sqlstr="delete from majorscore "
-	dbconn=DBConn()
-	dbconn.execSql(sqlstr)
-	
-    # 插入数据库
-def insertMajorScore(majorscore):
-	# print(majorscore)
-	sqlstr="insert into majorscore("
-
-	values="values("
-
-	for num in schoolMajorScoreFieldList :
-		fieldname=num.replace('\"','')
-		
-		if fieldname in majorscore:
-			sqlstr=sqlstr+num+","
-			
-			values=values+"'"+str(majorscore[fieldname]).replace('\'','\'\'')+"',"
-
-	sqlstr=sqlstr[0:len(sqlstr)-1]+")\n"+values[0:len(values)-1]+")"
-	# print(sqlstr)
-	dbconn=DBConn()
-	dbconn.execSql(sqlstr)
-	
-#近5年的专业成绩,默认5个线程执行
-def getMajorScoreNear5(college_name,province):
-	year=2024
-	while year>=2019:
-		getMajorScore(college_name,province,str(year))
-		year=year-1
-
-def getMajorScoreNear5s(college_names,province,threadno):
-
-	for college_name in college_names:
-		print("线程",threadno,college_name,province)
-		getMajorScoreNear5(college_name,province)
-
-# 大学名字、省份、线程数
-def getMajorScoreNear5Byhread(province,threadnum=5):
-	#获取所有大学清单
-	schoolNames=getAllSchoolName()
-	schoolNameList=[]
-	i=0
-	while i<threadnum:
-		schoolNameList.append([])
-		i=i+1
-	threadingList=[]
-
-	index=0
-	count=len(schoolNames)
-	for schoolName in schoolNames:
-		schoolNameList[index % threadnum].append(schoolName[0])
-		index=index+1
+def log(msg):
+    with _print_lock:
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
 
 
-	i=0
-	while i<threadnum:
-		threadingList.append(threading.Thread(target=getMajorScoreNear5s,args=(schoolNameList[i],province,i)))
-		print(schoolNameList[i])
-		i=i+1
+def safe_request(url, max_retries=3):
+    for attempt in range(max_retries):
+        try:
+            resp = session.get(url, timeout=15)
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("errno") != 0:
+                log(f"  API error (errno={data.get('errno')}): {url}")
+                return None
+            return data
+        except requests.exceptions.RequestException as e:
+            wait = (attempt + 1) * 2
+            log(f"  Request failed (attempt {attempt+1}/{max_retries}): {e}")
+            if attempt < max_retries - 1:
+                log(f"  Retrying in {wait}s...")
+                time.sleep(wait)
+    return None
 
-	#启动线程
-	i=0
-	while i<threadnum:
-		threadingList[i].start()
-		i=i+1
 
-#================================================================
-# 获取学校招生计划
-def getCollegePlanFromUrl(school,province,year,pn,rn):
-	# 参数pn-第几条记录开始，query-中文学校名，province-省，year-年份,curriculum-课程类型,3+3综合,rn-每页记录数
-	
-	url=schoolPlanUrl+"&query="+school+"&province="+province+"&year="+str(year)+"&pn="+str(pn)+"&rn="+str(rn)
-	try:
-		response=requests.get(url)
-		respText=response.text
-		respJson=json.loads(respText)
-		ret=respJson["data"]["list"]
-		# print(respText)
-		return ret
-	except:
-		print(url)
-		return None
-	
+# ====================== 学校列表 ======================
 
-# 插入招生计划数据库
-def insertCollegePlan(collegePlan,schoolName):
-	sqlstr="insert into college_plan(legalName,"
 
-	values="values('"+schoolName+"',"
+def fetch_school_page(page_no, page_size=10):
+    url = f"{BASE_URL}/list?rn={page_size}&pn={page_no}"
+    data = safe_request(url)
+    if data:
+        return data["data"]["ranking"]["tRow"]
+    return []
 
-	for num in schoolPlanFieldList :
-		fieldname=num.replace('\"','')
-		
-		if fieldname in collegePlan:
-			sqlstr=sqlstr+num+","
-			
-			values=values+"'"+str(collegePlan[fieldname]).replace('\'','\'\'')+"',"
 
-	sqlstr=sqlstr[0:len(sqlstr)-1]+")\n"+values[0:len(values)-1]+")"
-	# print(sqlstr)
-	dbconn=DBConn()
-	dbconn.execSql(sqlstr)
-	
-def getCollegePlan():
-	#获取所有大学清单
-	schoolNames=getAllSchoolName()
-	
-	for schoolName in schoolNames:
-		province="浙江"
-		year=2024
-		while year>2019 :
-			rn=50
-			pn=0
-			flag=True
-			while flag :
-				collegePlans=getCollegePlanFromUrl(schoolName[0],province,year,pn,rn)
-				if collegePlans==None or len(collegePlans)<=0 :
-					flag=False
-				else:
-					for collegePlan in collegePlans :
-						# print(collegePlan)
-						insertCollegePlan(collegePlan,schoolName[0])
-					print(schoolName[0],"-",province,"-",year,"-","查询成功！")
-					pn=pn+rn
-			year=year-1
-		
+def save_school(db, school_info):
+    fields = [
+        "college_name",
+        "rankTypeShow",
+        "rankType",
+        "rank",
+        "globalRank",
+        "uniqueRank",
+        "province",
+        "city",
+        "location",
+        "school_type",
+        "education",
+        "nature",
+        "batch",
+        "score_city",
+        "score_list",
+        "tag",
+    ]
 
-# insertSchoolScore()
-# getAllSchool()
-# print(getSchoolList(1))
-# getMajorScoreNear5Byhread("浙江")
-getMajorScore("宁波大学","浙江",2024)
-# getMajorScoreNear5Byhread("浙江")
-# getCollegePlanFromUrl("浙江大学","浙江","2024","22","10")
-# getCollegePlan()
+    values = {}
+    for f in fields:
+        val = school_info.get(f, "")
+        if isinstance(val, (list, dict)):
+            val = json.dumps(val, ensure_ascii=False)
+        values[f] = str(val)
+
+    values["logourl"] = school_info.get("logo", "")
+
+    columns = list(values.keys())
+    placeholders = ", ".join(["?"] * len(columns))
+    col_str = ", ".join(columns)
+    sql = f"INSERT INTO college_info ({col_str}) VALUES ({placeholders})"
+    db.execSql(sql, tuple(values[c] for c in columns))
+
+
+def crawl_all_schools():
+    log("===== 开始爬取学校列表 =====")
+    db = DBConn()
+    db.init_tables()
+
+    page_no = SCHOOL_LIST_START_PAGE
+    total_count = 0
+
+    while True:
+        schools = fetch_school_page(page_no)
+        if not schools:
+            break
+
+        for school in schools:
+            save_school(db, school)
+            total_count += 1
+            if MAX_SCHOOLS > 0 and total_count >= MAX_SCHOOLS:
+                break
+
+        log(f"  第 {page_no} 页完成，累计 {total_count} 所学校")
+
+        if MAX_SCHOOLS > 0 and total_count >= MAX_SCHOOLS:
+            break
+
+        time.sleep(REQUEST_DELAY)
+        page_no += 1
+
+    db.close()
+    log(f"===== 学校列表爬取完成，共 {total_count} 所 =====")
+    return total_count
+
+
+# ====================== 学校录取分数线 ======================
+
+
+def fetch_school_score(school_name, province, year, curriculum=CURRICULUM):
+    encoded_curriculum = quote(curriculum)
+    url = (
+        f"{BASE_URL}/schoolscore"
+        f"?curriculum={encoded_curriculum}"
+        f"&school={quote(school_name)}"
+        f"&province={quote(province)}"
+        f"&year={year}"
+    )
+    data = safe_request(url)
+    if data:
+        try:
+            return data["data"]["school_score"]["dataList"]
+        except (KeyError, TypeError):
+            return None
+    return None
+
+
+def crawl_school_scores():
+    log("===== 开始爬取学校录取分数线 =====")
+    db = DBConn()
+    db.init_tables()
+
+    schools = db.execQuery("SELECT DISTINCT college_name FROM college_info ORDER BY id")
+    if not schools:
+        log("  错误：没有学校数据，请先运行 schools 命令")
+        db.close()
+        return
+
+    fields = [
+        "legalName",
+        "province",
+        "year",
+        "curriculum",
+        "batchName",
+        "enrollType",
+        "minScore",
+        "minScoreOrder",
+        "minCha",
+        "enrollNum",
+    ]
+
+    total = 0
+    for idx, (school_name,) in enumerate(schools, 1):
+        for province in PROVINCES:
+            for year in range(YEAR_END, YEAR_START - 1, -1):
+                scores = fetch_school_score(school_name, province, year)
+                if not scores:
+                    continue
+
+                for score in scores:
+                    if score.get("year") != str(year):
+                        continue
+                    values = []
+                    for f in fields:
+                        values.append(str(score.get(f, "")))
+
+                    placeholders = ", ".join(["?"] * len(fields))
+                    col_str = ", ".join(fields)
+                    sql = f"INSERT INTO schoolscore ({col_str}) VALUES ({placeholders})"
+                    db.execSql(sql, tuple(values))
+                    total += 1
+
+                time.sleep(REQUEST_DELAY)
+
+        if idx % 50 == 0:
+            log(f"  已处理 {idx}/{len(schools)} 所学校，累计 {total} 条分数线")
+
+    db.close()
+    log(f"===== 学校录取分数线爬取完成，共 {total} 条 =====")
+
+
+# ====================== 专业分数线 ======================
+
+
+def fetch_major_scores_page(school_name, province, year, pn=1, rn=PAGE_SIZE):
+    url = (
+        f"{BASE_URL}/majorscore"
+        f"?rn={rn}&curriculum=&subject=&sortType&version=2&needFilter=1"
+        f"&school={quote(school_name)}"
+        f"&province={quote(province)}"
+        f"&year={year}"
+        f"&pn={pn}"
+    )
+    data = safe_request(url)
+    if data:
+        try:
+            return data["data"]["major_score"]["dataList"]
+        except (KeyError, TypeError):
+            return None
+    return None
+
+
+def crawl_major_scores_for_school(school_name, province, year, db):
+    fields = [
+        "legalName",
+        "majorName",
+        "province",
+        "year",
+        "curriculum",
+        "batchName",
+        "tags",
+        "minScore",
+        "minScoreOrder",
+        "simpleMajorName",
+        "majorNameDesc",
+        "simplifySpecialCourse",
+        "specialCourse",
+        "majorGroup",
+    ]
+
+    pn = 1
+    count = 0
+    while True:
+        majors = fetch_major_scores_page(school_name, province, year, pn)
+        if not majors:
+            break
+
+        if majors[0].get("year") != str(year):
+            break
+
+        for major in majors:
+            values = []
+            for f in fields:
+                val = major.get(f, "")
+                if isinstance(val, (list, dict)):
+                    val = json.dumps(val, ensure_ascii=False)
+                values.append(str(val))
+
+            placeholders = ", ".join(["?"] * len(fields))
+            col_str = ", ".join(fields)
+            sql = f"INSERT INTO majorscore ({col_str}) VALUES ({placeholders})"
+            db.execSql(sql, tuple(values))
+            count += 1
+
+        if len(majors) < PAGE_SIZE:
+            break
+        pn += 1
+        time.sleep(REQUEST_DELAY)
+
+    return count
+
+
+def _worker_major_scores(school_names, province, thread_id):
+    db = DBConn()
+    total = 0
+    for school_name in school_names:
+        for year in range(YEAR_END, YEAR_START - 1, -1):
+            cnt = crawl_major_scores_for_school(school_name, province, year, db)
+            total += cnt
+            time.sleep(REQUEST_DELAY)
+        log(f"  [线程{thread_id}] {school_name} - {province} 完成 ({total} 条)")
+    db.close()
+    return total
+
+
+def crawl_major_scores():
+    log("===== 开始爬取专业分数线（含专业组） =====")
+    db = DBConn()
+    db.init_tables()
+
+    schools = db.execQuery("SELECT DISTINCT college_name FROM college_info ORDER BY id")
+    if not schools:
+        log("  错误：没有学校数据，请先运行 schools 命令")
+        db.close()
+        return
+
+    school_names = [s[0] for s in schools]
+    db.close()
+
+    for province in PROVINCES:
+        log(f"  处理省份: {province}")
+
+        chunks = [[] for _ in range(THREAD_COUNT)]
+        for i, name in enumerate(school_names):
+            chunks[i % THREAD_COUNT].append(name)
+
+        threads = []
+        for t_id in range(THREAD_COUNT):
+            if not chunks[t_id]:
+                continue
+            t = threading.Thread(
+                target=_worker_major_scores,
+                args=(chunks[t_id], province, t_id),
+            )
+            threads.append(t)
+            t.start()
+
+        for t in threads:
+            t.join()
+
+    log("===== 专业分数线爬取完成 =====")
+
+
+# ====================== 招生计划 ======================
+
+
+def fetch_college_plan_page(school_name, province, year, pn=0, rn=50):
+    encoded_curriculum = quote(CURRICULUM)
+    url = (
+        f"{BASE_URL}/getrecruitingscheme"
+        f"?curriculum={encoded_curriculum}"
+        f"&query={quote(school_name)}"
+        f"&province={quote(province)}"
+        f"&year={year}"
+        f"&pn={pn}&rn={rn}"
+    )
+    data = safe_request(url)
+    if data:
+        try:
+            return data["data"]["list"]
+        except (KeyError, TypeError):
+            return None
+    return None
+
+
+def crawl_college_plans():
+    log("===== 开始爬取招生计划 =====")
+    db = DBConn()
+    db.init_tables()
+
+    schools = db.execQuery("SELECT DISTINCT college_name FROM college_info ORDER BY id")
+    if not schools:
+        log("  错误：没有学校数据，请先运行 schools 命令")
+        db.close()
+        return
+
+    fields = [
+        "major_name",
+        "province",
+        "curriculum",
+        "category",
+        "year",
+        "batch_name",
+        "enroll_num",
+        "tuition",
+        "lengthOfSchooling",
+        "selectSubjects",
+        "majorGroup",
+    ]
+
+    total = 0
+    for idx, (school_name,) in enumerate(schools, 1):
+        for province in PROVINCES:
+            for year in range(YEAR_END, YEAR_START - 1, -1):
+                pn = 0
+                rn = 50
+                while True:
+                    plans = fetch_college_plan_page(school_name, province, year, pn, rn)
+                    if not plans:
+                        break
+
+                    for plan in plans:
+                        values = [school_name]
+                        for f in fields:
+                            val = plan.get(f, "")
+                            if isinstance(val, (list, dict)):
+                                val = json.dumps(val, ensure_ascii=False)
+                            values.append(str(val))
+
+                        all_fields = ["legalName"] + fields
+                        placeholders = ", ".join(["?"] * len(all_fields))
+                        col_str = ", ".join(all_fields)
+                        sql = f"INSERT INTO college_plan ({col_str}) VALUES ({placeholders})"
+                        db.execSql(sql, tuple(values))
+                        total += 1
+
+                    if len(plans) < rn:
+                        break
+                    pn += rn
+                    time.sleep(REQUEST_DELAY)
+
+        if idx % 50 == 0:
+            log(f"  已处理 {idx}/{len(schools)} 所学校，累计 {total} 条招生计划")
+
+    db.close()
+    log(f"===== 招生计划爬取完成，共 {total} 条 =====")
+
+
+# ====================== CSV 导出 ======================
+
+
+def export_csv():
+    import csv
+
+    from config import CSV_OUTPUT_DIR
+
+    log("===== 开始导出 CSV =====")
+    db = DBConn()
+    output_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), CSV_OUTPUT_DIR)
+    os.makedirs(output_dir, exist_ok=True)
+
+    tables = {
+        "college_info": {
+            "sql": "SELECT college_name, rankTypeShow, rank, province, city, school_type, education, nature, batch, tag FROM college_info ORDER BY CAST(rank AS INTEGER)",
+            "headers": [
+                "学校名称",
+                "排名类型",
+                "排名",
+                "省份",
+                "城市",
+                "学校类型",
+                "学历",
+                "办学性质",
+                "批次",
+                "标签",
+            ],
+        },
+        "schoolscore": {
+            "sql": "SELECT legalName, province, year, curriculum, batchName, enrollType, minScore, minScoreOrder, minCha, enrollNum FROM schoolscore ORDER BY legalName, province, year DESC",
+            "headers": [
+                "学校名称",
+                "省份",
+                "年份",
+                "课程类型",
+                "批次",
+                "招生类型",
+                "最低分",
+                "最低位次",
+                "分差",
+                "录取人数",
+            ],
+        },
+        "majorscore": {
+            "sql": "SELECT legalName, majorName, province, year, curriculum, batchName, tags, minScore, minScoreOrder, majorGroup, specialCourse, simplifySpecialCourse FROM majorscore ORDER BY legalName, province, year DESC, CAST(minScore AS INTEGER) DESC",
+            "headers": [
+                "学校名称",
+                "专业名称",
+                "省份",
+                "年份",
+                "课程类型",
+                "批次",
+                "标签",
+                "最低分",
+                "最低位次",
+                "专业组",
+                "选课要求",
+                "简化选课要求",
+            ],
+        },
+        "college_plan": {
+            "sql": "SELECT legalName, major_name, province, curriculum, category, year, batch_name, enroll_num, tuition, lengthOfSchooling, selectSubjects, majorGroup FROM college_plan ORDER BY legalName, province, year DESC",
+            "headers": [
+                "学校名称",
+                "专业名称",
+                "省份",
+                "课程类型",
+                "类别",
+                "年份",
+                "批次",
+                "计划招生",
+                "学费",
+                "学制",
+                "选课要求",
+                "专业组",
+            ],
+        },
+    }
+
+    for table_name, info in tables.items():
+        rows = db.execQuery(info["sql"])
+        if not rows:
+            log(f"  {table_name}: 无数据，跳过")
+            continue
+
+        filepath = os.path.join(output_dir, f"{table_name}.csv")
+        with open(filepath, "w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.writer(f)
+            writer.writerow(info["headers"])
+            writer.writerows(rows)
+
+        log(f"  {table_name}: {len(rows)} 条 -> {filepath}")
+
+    db.close()
+    log("===== CSV 导出完成 =====")
+
+
+# ====================== 主入口 ======================
+
+
+def run_all():
+    start = datetime.now()
+    log("========== 高考数据爬取开始 ==========")
+    log(f"配置: 省份={PROVINCES}, 年份={YEAR_START}-{YEAR_END}, 课程={CURRICULUM}")
+    log(f"      线程数={THREAD_COUNT}, 请求间隔={REQUEST_DELAY}s")
+
+    db = DBConn()
+    db.init_tables()
+    db.close()
+
+    crawl_all_schools()
+    crawl_school_scores()
+    crawl_major_scores()
+    crawl_college_plans()
+
+    if AUTO_EXPORT_CSV:
+        export_csv()
+
+    elapsed = datetime.now() - start
+    log(f"========== 全部完成，总耗时: {elapsed} ==========")
+
+
+def main():
+    if len(sys.argv) < 2:
+        run_all()
+        return
+
+    db = DBConn()
+    db.init_tables()
+    db.close()
+
+    cmd = sys.argv[1].lower()
+    if cmd == "schools":
+        crawl_all_schools()
+    elif cmd == "scores":
+        crawl_school_scores()
+    elif cmd == "majors":
+        crawl_major_scores()
+    elif cmd == "plans":
+        crawl_college_plans()
+    elif cmd == "export":
+        export_csv()
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main()
